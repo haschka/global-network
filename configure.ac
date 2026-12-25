@@ -17,7 +17,7 @@ AC_SEARCH_LIBS([sqrt], [m])
 AC_SEARCH_LIBS([pthread_create], [pthread], [],
 	[AC_MSG_ERROR([POSIX threads are required])])
 
-PKG_CHECK_MODULES([DEPS], [sdl2 freetype2 fontconfig])
+PKG_CHECK_MODULES([DEPS], [sdl2 x11 freetype2 fontconfig])
 
 dnl Only needed for "make update-db" / "make update-map"
 AC_CHECK_PROGS([CURL], [curl])

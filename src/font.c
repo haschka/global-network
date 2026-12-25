@@ -28,39 +28,53 @@ int font_find(const char *pattern, char *out, size_t n) {
     return ok;
 }
 
-static void box_blur(float *img, int w, int h, int r) {
-    float *tmp = malloc(sizeof(float) * (w > h ? w : h));
-    for (int y = 0; y < h; y++) {
-        float *row = img + y * w;
-        for (int x = 0; x < w; x++) {
-            float s = 0;
-            int c = 0;
-            for (int k = -r; k <= r; k++) {
-                int xx = x + k;
-                if (xx >= 0 && xx < w) s += row[xx];
-                c++;
-            }
-            tmp[x] = s / c;
-        }
-        memcpy(row, tmp, sizeof(float) * w);
-    }
-    for (int x = 0; x < w; x++) {
-        for (int y = 0; y < h; y++) {
-            float s = 0;
-            int c = 0;
-            for (int k = -r; k <= r; k++) {
-                int yy = y + k;
-                if (yy >= 0 && yy < h) s += img[yy * w + x];
-                c++;
-            }
-            tmp[y] = s / c;
-        }
-        for (int y = 0; y < h; y++) img[y * w + x] = tmp[y];
-    }
-    free(tmp);
+static const unsigned extra[FONT_NEXTRA] = {
+    0x2013, 0x2014, 0x2026, 0x2022, 0x2018, 0x2019, 0x201C, 0x201D,
+    0x2190, 0x2191, 0x2192, 0x2193, 0x25B2, 0x25BC, 0x20AC,
+};
+/* U+FFFD is not in the table: a code point without a glyph is drawn as '?' */
+
+static unsigned slot_cp(int i) {
+    if (i < FONT_ASCII) return 0x20 + (unsigned)i;
+    if (i < FONT_ASCII + FONT_LATIN) return 0xA0 + (unsigned)(i - FONT_ASCII);
+    return extra[i - FONT_ASCII - FONT_LATIN];
 }
 
-int font_load(font_t *f, SDL_Renderer *r, const char *path, int px) {
+static int slot_of(unsigned cp) {
+    if (cp >= 0x20 && cp < 0x7F) return (int)cp - 0x20;
+    if (cp >= 0xA0 && cp < 0x180) return FONT_ASCII + (int)(cp - 0xA0);
+    for (int i = 0; i < FONT_NEXTRA; i++)
+        if (extra[i] == cp) return FONT_ASCII + FONT_LATIN + i;
+    return -1;
+}
+
+static const glyph_t *glyph(const font_t *f, unsigned cp) {
+    int i = slot_of(cp);
+    if (i < 0 || !f->g[i].present) i = '?' - 0x20;
+    return &f->g[i];
+}
+
+unsigned utf8_next(const char **sp) {
+    const unsigned char *s = (const unsigned char *)*sp;
+    unsigned c = s[0], cp;
+    int n;
+    if (c < 0x80) { *sp += 1; return c; }
+    if ((c & 0xE0) == 0xC0) cp = c & 0x1F, n = 1;
+    else if ((c & 0xF0) == 0xE0) cp = c & 0x0F, n = 2;
+    else if ((c & 0xF8) == 0xF0) cp = c & 0x07, n = 3;
+    else { *sp += 1; return 0xFFFD; }
+    for (int k = 1; k <= n; k++) {
+        if ((s[k] & 0xC0) != 0x80) { *sp += k; return 0xFFFD; }
+        cp = cp << 6 | (s[k] & 0x3F);
+    }
+    *sp += n + 1;
+    return cp;
+}
+
+/* The atlas: every glyph's bitmap packed on shelves, one alpha texture tinted at draw time.
+ * Packed tight, it is about a megabyte at DejaVu Sans Mono 8 and 290 dpi, and a few at the
+ * largest text scale. */
+int font_load(font_t *f, SDL_Renderer *r, const char *path, int px, int ascii_only) {
     memset(f, 0, sizeof *f);
     FT_Library lib;
     FT_Face face;
@@ -71,123 +85,96 @@ int font_load(font_t *f, SDL_Renderer *r, const char *path, int px) {
     f->ascent = face->size->metrics.ascender >> 6;
     f->line_h = face->size->metrics.height >> 6;
 
-    int pad = px / 3 + 2;
-    int maxw = 0, maxh = 0;
-    for (int c = 32; c < 127; c++) {
-        if (FT_Load_Char(face, c, FT_LOAD_RENDER)) continue;
-        FT_Bitmap *bm = &face->glyph->bitmap;
-        if ((int)bm->width > maxw) maxw = bm->width;
-        if ((int)bm->rows > maxh) maxh = bm->rows;
+    const int ng = ascii_only ? FONT_ASCII : FONT_NGLYPH, gap = 1;
+    long area = 0;
+    int maxw = 1;
+    /* pass 1: metrics, and a width for the atlas near the square of the area */
+    for (int i = 0; i < ng; i++) {
+        unsigned cp = slot_cp(i);
+        glyph_t *g = &f->g[i];
+        if (cp != ' ' && !FT_Get_Char_Index(face, cp)) continue;
+        if (FT_Load_Char(face, cp, FT_LOAD_DEFAULT)) continue;
+        FT_GlyphSlot gs = face->glyph;
+        g->present = 1;
+        g->adv = (int)(gs->advance.x >> 6);
+        g->w = (int)((gs->metrics.width >> 6) + 2);   /* rendering may round up a pixel */
+        g->h = (int)((gs->metrics.height >> 6) + 2);
+        area += (long)(g->w + gap) * (g->h + gap);
+        if (g->w > maxw) maxw = g->w;
+        if (cp == 'M') f->adv = g->adv;
     }
-    int cw = maxw + 2 * pad, ch = maxh + 2 * pad;
-    int cols = 16, rows = 6;
-    int W = cw * cols, H = ch * rows;
-    float *core = calloc((size_t)W * H, sizeof(float));
-    float *cell = malloc(sizeof(float) * cw * ch);
-    float *glow = calloc((size_t)W * H, sizeof(float));
-
-    for (int c = 32; c < 127; c++) {
-        glyph_t *g = &f->g[c - 32];
-        int i = c - 32;
-        g->x = (i % cols) * cw;
-        g->y = (i / cols) * ch;
-        if (FT_Load_Char(face, c, FT_LOAD_RENDER)) continue;
+    int W = (int)ceil(sqrt((double)area) * 1.1);
+    if (W < maxw + gap) W = maxw + gap;
+    /* pass 2: render, packing left to right on shelves */
+    int sx = 0, sy = 0, shelf = 0, cap = 0;
+    unsigned char *pix = NULL;
+    for (int i = 0; i < ng; i++) {
+        glyph_t *g = &f->g[i];
+        if (!g->present) continue;
+        if (FT_Load_Char(face, slot_cp(i), FT_LOAD_RENDER)) { g->present = 0; continue; }
         FT_GlyphSlot gs = face->glyph;
         FT_Bitmap *bm = &gs->bitmap;
-        g->w = bm->width + 2 * pad;
-        g->h = bm->rows + 2 * pad;
-        g->bx = gs->bitmap_left - pad;
-        g->by = gs->bitmap_top + pad;
-        g->adv = gs->advance.x >> 6;
-        if (c == 'M') f->adv = g->adv;
-        for (int y = 0; y < (int)bm->rows; y++)
-            for (int x = 0; x < (int)bm->width; x++)
-                core[(g->y + pad + y) * W + g->x + pad + x] = bm->buffer[y * bm->pitch + x] / 255.f;
-        /* glow: blur this cell in isolation */
+        g->w = (int)bm->width;
+        g->h = (int)bm->rows;
+        g->bx = gs->bitmap_left;
+        g->by = gs->bitmap_top;
+        if (sx + g->w + gap > W) sx = 0, sy += shelf, shelf = 0;
+        g->x = sx, g->y = sy;
+        if (sy + g->h + gap > cap) {
+            int ncap = (sy + g->h + gap) * 2;
+            unsigned char *np = realloc(pix, (size_t)W * ncap);
+            if (!np) { free(pix); FT_Done_Face(face); FT_Done_FreeType(lib); return 0; }
+            memset(np + (size_t)W * cap, 0, (size_t)W * (ncap - cap));
+            pix = np, cap = ncap;
+        }
         for (int y = 0; y < g->h; y++)
-            for (int x = 0; x < g->w; x++) cell[y * g->w + x] = core[(g->y + y) * W + g->x + x];
-        int br = pad / 3 > 1 ? pad / 3 : 1;
-        for (int k = 0; k < 3; k++) box_blur(cell, g->w, g->h, br);
-        for (int y = 0; y < g->h; y++)
-            for (int x = 0; x < g->w; x++) {
-                float v = cell[y * g->w + x] * 2.2f;
-                glow[(g->y + y) * W + g->x + x] = v > 1 ? 1 : v;
-            }
+            memcpy(pix + (size_t)(sy + y) * W + sx, bm->buffer + y * bm->pitch, (size_t)g->w);
+        sx += g->w + gap;
+        if (g->h + gap > shelf) shelf = g->h + gap;
     }
     FT_Done_Face(face);
     FT_Done_FreeType(lib);
+    int H = sy + shelf;
+    if (H < 1) H = 1;
+    if (!f->g['?' - 0x20].present) { free(pix); return 0; }
 
     SDL_Surface *s1 = SDL_CreateRGBSurfaceWithFormat(0, W, H, 32, SDL_PIXELFORMAT_RGBA32);
-    SDL_Surface *s2 = SDL_CreateRGBSurfaceWithFormat(0, W, H, 32, SDL_PIXELFORMAT_RGBA32);
+    if (!s1) { free(pix); return 0; }
     for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++) {
+        for (int x = 0; x < W; x++)
             ((Uint32 *)s1->pixels)[y * (s1->pitch / 4) + x] =
-                SDL_MapRGBA(s1->format, 255, 255, 255, (Uint8)(core[y * W + x] * 255));
-            ((Uint32 *)s2->pixels)[y * (s2->pitch / 4) + x] =
-                SDL_MapRGBA(s2->format, 255, 255, 255, (Uint8)(glow[y * W + x] * 255));
-        }
+                SDL_MapRGBA(s1->format, 255, 255, 255, pix && y < cap ? pix[(size_t)y * W + x] : 0);
+    free(pix);
     f->tex = SDL_CreateTextureFromSurface(r, s1);
-    f->glow = SDL_CreateTextureFromSurface(r, s2);
-    SDL_SetTextureBlendMode(f->tex, SDL_BLENDMODE_BLEND);
-    SDL_SetTextureBlendMode(f->glow, SDL_BLENDMODE_ADD);
     SDL_FreeSurface(s1);
-    SDL_FreeSurface(s2);
-    free(core);
-    free(glow);
-    free(cell);
+    if (!f->tex) return 0;
+    SDL_SetTextureBlendMode(f->tex, SDL_BLENDMODE_BLEND);
+    f->atlas_w = W, f->atlas_h = H;
     return 1;
 }
 
 void font_free(font_t *f) {
     if (f->tex) SDL_DestroyTexture(f->tex);
-    if (f->glow) SDL_DestroyTexture(f->glow);
-    f->tex = f->glow = NULL;
+    f->tex = NULL;
 }
 
 float text_w(font_t *f, const char *s) {
     float w = 0;
-    for (; *s; s++) {
-        unsigned c = (unsigned char)*s;
-        if (c < 32 || c > 126) c = '?';
-        w += f->g[c - 32].adv;
-    }
+    while (*s) w += glyph(f, utf8_next(&s))->adv;
     return w;
 }
 
-float text(SDL_Renderer *r, font_t *f, float x, float y, const char *s, rgb_t c, float a, float glow) {
-    float base = floorf(y) + f->ascent;
-    float x0 = floorf(x);
-    Uint8 R = (Uint8)(c.r * 255), G = (Uint8)(c.g * 255), B = (Uint8)(c.b * 255);
+float text(SDL_Renderer *r, font_t *f, float x, float y, const char *s, rgb_t c, float a) {
+    float base = floorf(y) + f->ascent, x0 = floorf(x), px = x0;
     if (a > 1) a = 1;
-    if (glow > 0) {
-        float ga = a * glow;
-        if (ga > 1) ga = 1;
-        SDL_SetTextureColorMod(f->glow, R, G, B);
-        SDL_SetTextureAlphaMod(f->glow, (Uint8)(ga * 255));
-        float px = x0;
-        for (const char *p = s; *p; p++) {
-            unsigned ch = (unsigned char)*p;
-            if (ch < 32 || ch > 126) ch = '?';
-            glyph_t *g = &f->g[ch - 32];
-            if (ch != ' ') {
-                SDL_Rect src = { g->x, g->y, g->w, g->h };
-                SDL_FRect dst = { px + g->bx, base - g->by, g->w, g->h };
-                SDL_RenderCopyF(r, f->glow, &src, &dst);
-            }
-            px += g->adv;
-        }
-    }
-    rgb_t hc = glow > 0 ? mix(c, rgb(1, 1, 1), 0.45f) : c;
-    SDL_SetTextureColorMod(f->tex, (Uint8)(hc.r * 255), (Uint8)(hc.g * 255), (Uint8)(hc.b * 255));
+    SDL_SetTextureColorMod(f->tex, (Uint8)(c.r * 255), (Uint8)(c.g * 255), (Uint8)(c.b * 255));
     SDL_SetTextureAlphaMod(f->tex, (Uint8)(a * 255));
-    float px = x0;
-    for (const char *p = s; *p; p++) {
-        unsigned ch = (unsigned char)*p;
-        if (ch < 32 || ch > 126) ch = '?';
-        glyph_t *g = &f->g[ch - 32];
-        if (ch != ' ') {
+    while (*s) {
+        unsigned cp = utf8_next(&s);
+        const glyph_t *g = glyph(f, cp);
+        if (cp != ' ' && g->w > 0) {
             SDL_Rect src = { g->x, g->y, g->w, g->h };
-            SDL_FRect dst = { px + g->bx, base - g->by, g->w, g->h };
+            SDL_FRect dst = { px + g->bx, base - g->by, (float)g->w, (float)g->h };
             SDL_RenderCopyF(r, f->tex, &src, &dst);
         }
         px += g->adv;
@@ -195,8 +182,8 @@ float text(SDL_Renderer *r, font_t *f, float x, float y, const char *s, rgb_t c,
     return px - x0;
 }
 
-float text_r(SDL_Renderer *r, font_t *f, float x, float y, const char *s, rgb_t c, float a, float glow) {
+float text_r(SDL_Renderer *r, font_t *f, float x, float y, const char *s, rgb_t c, float a) {
     float w = text_w(f, s);
-    text(r, f, x - w, y, s, c, a, glow);
+    text(r, f, x - w, y, s, c, a);
     return w;
 }
